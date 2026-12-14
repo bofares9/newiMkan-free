@@ -1,0 +1,86 @@
+name: Build iMkan IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: فك ضغط المشروع
+        run: |
+          if [ -f iMkan-iOS.zip ]; then
+            rm -rf src && mkdir src
+            unzip -q iMkan-iOS.zip -d src
+            PROJ=$(dirname "$(find src -name project.yml -maxdepth 3 | head -n 1)")
+          else
+            PROJ=.
+          fi
+          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
+          echo "المشروع في: $PROJ"
+
+      - name: اختيار Xcode 26 (الزجاج السائل)
+        run: |
+          X=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -v -i beta | sort -V | tail -n 1)
+          if [ -n "$X" ]; then sudo xcode-select -s "$X"; fi
+          xcodebuild -version
+
+      - name: تثبيت الأدوات
+        run: brew install xcodegen ldid
+
+      - name: توليد مشروع Xcode
+        working-directory: ${{ env.PROJ }}
+        run: xcodegen generate
+
+      - name: البناء (بدون توقيع)
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -o pipefail
+          xcodebuild -project iMkan.xcodeproj -target iMkan -configuration Release -sdk iphoneos \
+            SYMROOT="$PWD/build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            build | tee build.log | grep -E "error:|warning: unable|BUILD (SUCCEEDED|FAILED)" || true
+          test -d build/Release-iphoneos/iMkan.app || { echo "::error::فشل البناء — شوف آخر الأخطاء تحت"; grep -B2 -A6 "error:" build.log | head -n 120; exit 1; }
+
+      - name: توقيع وهمي (للجلبريك) وتجهيز IPA
+        working-directory: ${{ env.PROJ }}
+        run: |
+          rm -rf Payload && mkdir Payload
+          cp -R build/Release-iphoneos/iMkan.app Payload/
+          if [ -d Payload/iMkan.app/PlugIns/iMkanShare.appex ]; then
+            ldid -SSupport/share.entitlements Payload/iMkan.app/PlugIns/iMkanShare.appex/iMkanShare
+          fi
+          ldid -SSupport/app.entitlements Payload/iMkan.app/iMkan
+          zip -qry iMkan.ipa Payload
+          ls -la iMkan.ipa
+          mkdir -p "$GITHUB_WORKSPACE/out" && cp iMkan.ipa "$GITHUB_WORKSPACE/out/"
+
+      - name: نشر ملف IPA في Releases (رابط تحميل مباشر)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          gh release create "$TAG" out/iMkan.ipa \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "iMkan iOS — بناء ${{ github.run_number }}" \
+            --notes "نسخة 2.2 · بناء رقم ${{ github.run_number }}" \
+            --latest
+          echo "رابط التحميل: https://github.com/${{ github.repository }}/releases/latest/download/iMkan.ipa"
+
+      - name: رفع سجل البناء عند الفشل
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ env.PROJ }}/build.log
